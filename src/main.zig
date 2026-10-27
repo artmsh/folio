@@ -187,7 +187,8 @@ const Viewer = struct {
     name: []const u8 = "",
     window: id = null,
     view: id = null,
-    root: id = null,
+    root: id = null, // the view's layer: AppKit owns its geometry
+    content: id = null, // ours, top-left origin, holds the page layers
     slots: []Slot = &.{},
     /// The render width each page should get; workers drop jobs that no longer match.
     want: []std.atomic.Value(u32) = &.{},
@@ -278,6 +279,7 @@ const Viewer = struct {
 
         send(fn (id, SEL) callconv(.c) void, class("CATransaction"), "begin", .{});
         send(fn (id, SEL, bool) callconv(.c) void, class("CATransaction"), "setDisableActions:", .{true});
+        send(fn (id, SEL, NSRect) callconv(.c) void, v.content, "setFrame:", .{NSRect{ .x = 0, .y = 0, .w = v.view_w, .h = v.view_h }});
         for (v.slots, 0..) |*s, i| {
             if (i >= keep_lo and i <= keep_hi) {
                 if (s.layer == null) s.layer = v.newPageLayer();
@@ -311,7 +313,7 @@ const Viewer = struct {
         send(fn (id, SEL, id) callconv(.c) void, l, "setContentsGravity:", .{kCAGravityResize});
         send(fn (id, SEL, id) callconv(.c) void, l, "setMinificationFilter:", .{kCAFilterTrilinear});
         send(fn (id, SEL, id) callconv(.c) void, l, "setMagnificationFilter:", .{kCAFilterLinear});
-        send(fn (id, SEL, id) callconv(.c) void, v.root, "addSublayer:", .{l});
+        send(fn (id, SEL, id) callconv(.c) void, v.content, "addSublayer:", .{l});
         return l;
     }
 
@@ -730,7 +732,10 @@ fn openDocument(given: [:0]const u8) !void {
     send(fn (id, SEL, id) callconv(.c) void, v.window, "setDelegate:", .{delegate});
 
     v.root = msg0(class("CALayer"), "layer");
-    send(fn (id, SEL, bool) callconv(.c) void, v.root, "setGeometryFlipped:", .{true});
+    // AppKit resets geometryFlipped on a view's own layer, so the flip lives on a sublayer it leaves alone.
+    v.content = msg0(class("CALayer"), "layer");
+    send(fn (id, SEL, bool) callconv(.c) void, v.content, "setGeometryFlipped:", .{true});
+    send(fn (id, SEL, id) callconv(.c) void, v.root, "addSublayer:", .{v.content});
     const backdrop = CGColorCreateSRGB(0.32, 0.32, 0.34, 1);
     defer CFRelease(backdrop);
     send(fn (id, SEL, CFTypeRef) callconv(.c) void, v.root, "setBackgroundColor:", .{backdrop});
