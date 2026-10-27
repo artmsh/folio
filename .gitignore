@@ -49,3 +49,4 @@ zig-out/
 *.pbm
 *.pgm
 *.ppm
+.worktrees/
