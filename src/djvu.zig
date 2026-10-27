@@ -17,7 +17,6 @@ pub const Zp = struct {
     fence: u32 = 0,
     buffer: u32 = 0,
     scount: u32 = 0,
-    delay: u32 = 25,
 
     pub fn init(src: []const u8) Zp {
         var z = Zp{ .src = src };
@@ -33,8 +32,7 @@ pub const Zp = struct {
             z.pos += 1;
             return z.src[z.pos - 1];
         }
-        if (z.delay > 0) z.delay -= 1; // past the end: DjVuLibre throws after 25 bytes of 0xff, we keep going
-        return 0xff;
+        return 0xff; // past the end; DjVuLibre throws after 25 such bytes, we keep going
     }
 
     fn preload(z: *Zp) void {
@@ -293,14 +291,12 @@ pub const PageInfo = struct {
     height: u32 = 0,
     dpi: u32 = 300,
     version: u32 = 24,
-    rotation: u2 = 0, // quarter turns counter-clockwise
 };
 
 pub const Bookmark = struct { title: []const u8, url: []const u8, depth: u32 };
 
 pub const Document = struct {
     arena_state: std.heap.ArenaAllocator,
-    bytes: []const u8,
     components: []Component = &.{},
     pages: []PageInfo = &.{},
     bookmarks: []Bookmark = &.{},
@@ -317,7 +313,7 @@ pub const Document = struct {
         errdefer arena_state.deinit();
         const arena = arena_state.allocator();
         const d = try arena.create(Document);
-        d.* = .{ .arena_state = undefined, .bytes = bytes };
+        d.* = .{ .arena_state = undefined };
         const body = if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "AT&T")) bytes[4..] else bytes;
         const top = chunkAt(body, 0) orelse return error.Corrupt;
         if (!top.is("FORM")) return error.Corrupt;
@@ -351,21 +347,24 @@ pub const Document = struct {
         return null;
     }
 
-    /// The shared shape dictionary in component `index` (a FORM:DJVI with a Djbz), decoded once.
-    fn dict(d: *Document, index: usize) Error!*Dict {
+    /// The shared shape dictionary in component `index` (a FORM:DJVI with a Djbz), decoded once;
+    /// null if the component has none.
+    pub fn dict(d: *Document, index: usize) Error!?*Dict {
         _ = std.c.pthread_mutex_lock(&d.dict_lock);
         defer _ = std.c.pthread_mutex_unlock(&d.dict_lock);
+        return d.dictLocked(index, 0);
+    }
+
+    fn dictLocked(d: *Document, index: usize, depth: u32) Error!?*Dict {
         if (d.dicts[index]) |x| return x;
-        const form = d.components[index].form orelse return error.Corrupt;
+        if (depth > 8) return error.Corrupt; // an INCL cycle
+        const form = d.components[index].form orelse return null;
         var it = form.children();
         var inherited: ?*const Dict = null;
         while (it.next()) |c| {
             if (c.is("INCL")) {
                 const sub = d.findComponent(trim(c.data)) orelse return error.Corrupt;
-                if (sub == index) return error.Corrupt;
-                _ = std.c.pthread_mutex_unlock(&d.dict_lock);
-                defer _ = std.c.pthread_mutex_lock(&d.dict_lock);
-                inherited = try d.dict(sub);
+                inherited = try d.dictLocked(sub, depth + 1);
             } else if (c.is("Djbz")) {
                 const arena = d.arena_state.allocator();
                 const x = try arena.create(Dict);
@@ -374,7 +373,14 @@ pub const Document = struct {
                 return x;
             }
         }
-        return error.Corrupt;
+        return null;
+    }
+
+    /// Decode every shared dictionary now (on a worker), so the first pages do not wait for them.
+    pub fn prewarm(d: *Document) void {
+        for (d.components, 0..) |c, i| if (c.kind() == 0) {
+            _ = d.dict(i) catch {};
+        };
     }
 };
 
@@ -389,19 +395,13 @@ fn pageInfo(form: Chunk) PageInfo {
         if (!c.is("INFO")) continue;
         const b = c.data;
         if (b.len >= 4) {
-            p.width = (@as(u32, b[0]) << 8) | b[1];
-            p.height = (@as(u32, b[2]) << 8) | b[3];
+            p.width = std.mem.readInt(u16, b[0..2], .big);
+            p.height = std.mem.readInt(u16, b[2..4], .big);
         }
         if (b.len >= 5) p.version = b[4];
-        if (b.len >= 6 and b[5] != 0xff) p.version = (@as(u32, b[5]) << 8) | b[4];
-        if (b.len >= 8 and b[7] != 0xff) p.dpi = (@as(u32, b[7]) << 8) | b[6];
+        if (b.len >= 6 and b[5] != 0xff) p.version = std.mem.readInt(u16, b[4..6], .little);
+        if (b.len >= 8 and b[7] != 0xff) p.dpi = std.mem.readInt(u16, b[6..8], .little);
         if (p.dpi < 25 or p.dpi > 6000) p.dpi = 300;
-        if (b.len >= 10) p.rotation = switch (b[9] & 7) {
-            6 => 1,
-            2 => 2,
-            5 => 3,
-            else => 0,
-        };
         break;
     }
     return p;
@@ -413,7 +413,7 @@ fn decodeDirm(arena: Allocator, bytes: []const u8, dirm: Chunk) Error![]Componen
     const bundled = b[0] & 0x80 != 0;
     const ver = b[0] & 0x7f;
     if (!bundled) return error.Unsupported; // indirect documents: pages live in separate files
-    const n = (@as(usize, b[1]) << 8) | b[2];
+    const n: usize = std.mem.readInt(u16, b[1..3], .big);
     if (b.len < 3 + 4 * n) return error.Corrupt;
     const comps = try arena.alloc(Component, n);
     var pos: usize = 3;
@@ -455,7 +455,7 @@ fn cstr(b: []const u8, pos: *usize) []const u8 {
 fn decodeNavm(arena: Allocator, data: []const u8) Error![]Bookmark {
     const b = try bzz(arena, data);
     if (b.len < 2) return error.Corrupt;
-    const total = (@as(usize, b[0]) << 8) | b[1];
+    const total: usize = std.mem.readInt(u16, b[0..2], .big);
     var out: std.ArrayList(Bookmark) = .empty;
     var pos: usize = 2;
     var stack: std.ArrayList(u32) = .empty; // children still to read at each open level
@@ -565,15 +565,8 @@ const Rec = enum(u8) {
     end_of_data = 11,
 };
 
-const Jb2Decoder = struct {
-    a: Allocator,
-    zp: Zp,
-    is_dict: bool,
-    old_bug: bool = false,
-    inherited: ?*const Dict,
-    bitcells: std.ArrayList(u8) = .empty,
-    leftcell: std.ArrayList(u32) = .empty,
-    rightcell: std.ArrayList(u32) = .empty,
+/// The roots of JB2's number-coding trees; REQUIRED_DICT_OR_RESET zeroes them all.
+const NumCtx = struct {
     dist_comment_byte: u32 = 0,
     dist_comment_length: u32 = 0,
     dist_record_type: u32 = 0,
@@ -590,6 +583,18 @@ const Jb2Decoder = struct {
     rel_loc_y_last: u32 = 0,
     rel_size_x: u32 = 0,
     rel_size_y: u32 = 0,
+};
+
+const Jb2Decoder = struct {
+    a: Allocator,
+    zp: Zp,
+    is_dict: bool,
+    old_bug: bool = false,
+    inherited: ?*const Dict,
+    bitcells: std.ArrayList(u8) = .empty,
+    leftcell: std.ArrayList(u32) = .empty,
+    rightcell: std.ArrayList(u32) = .empty,
+    num: NumCtx = .{},
     dist_refinement_flag: u8 = 0,
     offset_type_dist: u8 = 0,
     bitdist: [1024]u8 = @splat(0),
@@ -609,7 +614,8 @@ const Jb2Decoder = struct {
     libinfo: std.ArrayList(LibRect) = .empty,
     blits: std.ArrayList(Blit) = .empty,
     zeros: []u8 = &.{},
-    zero_pad: usize = 64,
+
+    const zero_pad = 64;
 
     fn initCells(j: *Jb2Decoder) Error!void {
         j.bitcells.clearRetainingCapacity();
@@ -683,7 +689,7 @@ const Jb2Decoder = struct {
     }
 
     fn resetNumcoder(j: *Jb2Decoder) Error!void {
-        inline for (.{ "dist_comment_byte", "dist_comment_length", "dist_record_type", "dist_match_index", "abs_loc_x", "abs_loc_y", "abs_size_x", "abs_size_y", "image_size_dist", "inherited_shape_count_dist", "rel_loc_x_current", "rel_loc_x_last", "rel_loc_y_current", "rel_loc_y_last", "rel_size_x", "rel_size_y" }) |f| @field(j, f) = 0;
+        j.num = .{};
         try j.initCells();
     }
 
@@ -704,17 +710,17 @@ const Jb2Decoder = struct {
     }
 
     fn zerosFor(j: *Jb2Decoder, w: u32) Error![*]u8 {
-        const need = w + 2 * j.zero_pad;
+        const need = w + 2 * zero_pad;
         if (j.zeros.len < need) {
             j.zeros = try j.a.alloc(u8, need * 2);
             @memset(j.zeros, 0);
         }
-        return j.zeros.ptr + j.zero_pad;
+        return j.zeros.ptr + zero_pad;
     }
 
     fn markSize(j: *Jb2Decoder, cw: i32, ch: i32, relative: bool, border: u32) Error!Bitmap {
-        const w = if (relative) cw + try j.codeNum(big_negative, big_positive, &j.rel_size_x) else try j.codeNum(0, big_positive, &j.abs_size_x);
-        const h = if (relative) ch + try j.codeNum(big_negative, big_positive, &j.rel_size_y) else try j.codeNum(0, big_positive, &j.abs_size_y);
+        const w = if (relative) cw + try j.codeNum(big_negative, big_positive, &j.num.rel_size_x) else try j.codeNum(0, big_positive, &j.num.abs_size_x);
+        const h = if (relative) ch + try j.codeNum(big_negative, big_positive, &j.num.rel_size_y) else try j.codeNum(0, big_positive, &j.num.abs_size_y);
         if (w < 0 or w > 0xffff or h < 0 or h > 0xffff) return error.Corrupt;
         return Bitmap.init(j.a, @intCast(h), @intCast(w), border);
     }
@@ -790,8 +796,8 @@ const Jb2Decoder = struct {
         var left: i32 = undefined;
         var bottom: i32 = undefined;
         if (j.zp.decode(&j.offset_type_dist) == 1) {
-            const x_diff = try j.codeNum(big_negative, big_positive, &j.rel_loc_x_last);
-            const y_diff = try j.codeNum(big_negative, big_positive, &j.rel_loc_y_last);
+            const x_diff = try j.codeNum(big_negative, big_positive, &j.num.rel_loc_x_last);
+            const y_diff = try j.codeNum(big_negative, big_positive, &j.num.rel_loc_y_last);
             left = j.last_row_left + x_diff;
             const top = j.last_row_bottom + y_diff;
             bottom = top - rows + 1;
@@ -802,8 +808,8 @@ const Jb2Decoder = struct {
             j.last_row_bottom = bottom;
             j.fillShortList(bottom);
         } else {
-            const x_diff = try j.codeNum(big_negative, big_positive, &j.rel_loc_x_current);
-            const y_diff = try j.codeNum(big_negative, big_positive, &j.rel_loc_y_current);
+            const x_diff = try j.codeNum(big_negative, big_positive, &j.num.rel_loc_x_current);
+            const y_diff = try j.codeNum(big_negative, big_positive, &j.num.rel_loc_y_current);
             left = j.last_right + x_diff;
             bottom = j.last_bottom + y_diff;
             j.last_left = left;
@@ -816,7 +822,7 @@ const Jb2Decoder = struct {
 
     fn matchIndex(j: *Jb2Decoder) Error!struct { lib: u32, shape: u32 } {
         if (j.lib2shape.items.len == 0) return error.Corrupt;
-        const m = try j.codeNum(0, @as(i32, @intCast(j.lib2shape.items.len)) - 1, &j.dist_match_index);
+        const m = try j.codeNum(0, @as(i32, @intCast(j.lib2shape.items.len)) - 1, &j.num.dist_match_index);
         if (m < 0 or m >= j.lib2shape.items.len) return error.Corrupt;
         const lib: u32 = @intCast(m);
         return .{ .lib = lib, .shape = j.lib2shape.items[lib] };
@@ -829,7 +835,7 @@ const Jb2Decoder = struct {
 
     /// One record. Returns false after END_OF_DATA.
     fn record(j: *Jb2Decoder) Error!bool {
-        const rt = try j.codeNum(@backingInt(Rec.start_of_data), @backingInt(Rec.end_of_data), &j.dist_record_type);
+        const rt = try j.codeNum(@backingInt(Rec.start_of_data), @backingInt(Rec.end_of_data), &j.num.dist_record_type);
         const rec: Rec = @fromBackingInt(@intCast(@as(u8, @intCast(rt))));
         if (j.is_dict) switch (rec) {
             .start_of_data, .new_mark_library_only, .matched_refine_library_only, .preserved_comment, .required_dict_or_reset, .end_of_data => {},
@@ -839,8 +845,8 @@ const Jb2Decoder = struct {
         var bm: ?Bitmap = null;
         switch (rec) {
             .start_of_data => {
-                const w = try j.codeNum(0, big_positive, &j.image_size_dist);
-                const h = try j.codeNum(0, big_positive, &j.image_size_dist);
+                const w = try j.codeNum(0, big_positive, &j.num.image_size_dist);
+                const h = try j.codeNum(0, big_positive, &j.num.image_size_dist);
                 if (j.is_dict) {
                     if (w != 0 or h != 0) return error.Corrupt;
                     j.last_left = 1;
@@ -875,7 +881,8 @@ const Jb2Decoder = struct {
                 const m = try j.matchIndex();
                 const l = j.libinfo.items[m.lib];
                 const b = try j.markSize(l.right - l.left + 1, l.top - l.bottom + 1, true, 4);
-                // DjVuLibre's image decoder skips the cross-coding for MATCHED_REFINE_LIBRARY_ONLY; its dictionary decoder does not.
+                // In an image, DjVuLibre's shared encoder/decoder record code writes no refinement bits for
+                // MATCHED_REFINE_LIBRARY_ONLY; in a dictionary it does.
                 if (rec != .matched_refine_library_only or j.is_dict) try j.bitmapByCrossCoding(b, j.shapes.items[m.shape], m.lib);
                 if (rec != .matched_refine_library_only) try j.relativeLocation(&blit, @intCast(b.h), @intCast(b.w));
                 bm = b;
@@ -895,19 +902,19 @@ const Jb2Decoder = struct {
             .non_mark_data => {
                 const b = try j.markSize(0, 0, false, 3);
                 try j.bitmapDirectly(b);
-                const left = try j.codeNum(1, j.image_columns, &j.abs_loc_x);
-                const top = try j.codeNum(1, j.image_rows, &j.abs_loc_y);
+                const left = try j.codeNum(1, j.image_columns, &j.num.abs_loc_x);
+                const top = try j.codeNum(1, j.image_rows, &j.num.abs_loc_y);
                 blit.bottom = top - @as(i32, @intCast(b.h));
                 blit.left = left - 1;
                 bm = b;
             },
             .preserved_comment => {
-                const size = try j.codeNum(0, big_positive, &j.dist_comment_length);
-                for (0..@intCast(size)) |_| _ = try j.codeNum(0, 255, &j.dist_comment_byte);
+                const size = try j.codeNum(0, big_positive, &j.num.dist_comment_length);
+                for (0..@intCast(size)) |_| _ = try j.codeNum(0, 255, &j.num.dist_comment_byte);
             },
             .required_dict_or_reset => {
                 if (!j.gotstart) {
-                    const size = try j.codeNum(0, big_positive, &j.inherited_shape_count_dist);
+                    const size = try j.codeNum(0, big_positive, &j.num.inherited_shape_count_dist);
                     if (size > 0) {
                         const d = j.inherited orelse return error.Corrupt;
                         if (d.shapes.len != size) return error.Corrupt;
@@ -1402,8 +1409,8 @@ const Iw44 = struct {
             const major = data[2];
             const minor = data[3];
             if (major & 0x7f != 1 or minor > 2) return error.Unsupported;
-            const w = (@as(u32, data[4]) << 8) | data[5];
-            const h = (@as(u32, data[6]) << 8) | data[7];
+            const w: u32 = std.mem.readInt(u16, data[4..6], .big);
+            const h: u32 = std.mem.readInt(u16, data[6..8], .big);
             pos = 8;
             var delay: u8 = 0;
             if (minor >= 2) {
@@ -1438,26 +1445,26 @@ const Iw44 = struct {
         s.cserial += 1;
     }
 
-    fn pixmap(s: *Iw44, a: Allocator) Error!Pixmap {
+    /// The decoded image in `a`; reconstruction buffers come from `scratch`.
+    fn pixmap(s: *Iw44, a: Allocator, scratch: Allocator) Error!Pixmap {
         const w = s.y.iw;
         const h = s.y.ih;
         const n = w * h;
+        const out = try a.alloc(u8, if (s.color) n * 3 else n);
+        const signed = std.mem.bytesAsSlice(i8, out);
         if (!s.color) {
-            const out = try a.alloc(u8, n);
-            try s.y.image(a, @ptrCast(out), 1, false);
-            for (out) |*v| v.* = @intCast(127 - @as(i32, @as(i8, @bitCast(v.*))));
+            try s.y.image(scratch, signed, 1, false);
+            for (out, signed) |*v, x| v.* = @intCast(127 - @as(i32, x));
             return .{ .w = w, .h = h, .gray = true, .data = out };
         }
-        const ycc = try a.alloc(i8, n * 3);
-        defer a.free(ycc);
-        try s.y.image(a, ycc, 3, false);
-        try s.cb.image(a, ycc[1..], 3, s.crcb_half);
-        try s.cr.image(a, ycc[2..], 3, s.crcb_half);
-        const out = try a.alloc(u8, n * 3);
+        // Y, Cb, Cr interleaved in `out`, then converted in place
+        try s.y.image(scratch, signed, 3, false);
+        try s.cb.image(scratch, signed[1..], 3, s.crcb_half);
+        try s.cr.image(scratch, signed[2..], 3, s.crcb_half);
         for (0..n) |i| {
-            const y: i32 = ycc[i * 3];
-            const b: i32 = ycc[i * 3 + 1];
-            const r: i32 = ycc[i * 3 + 2];
+            const y: i32 = signed[i * 3];
+            const b: i32 = signed[i * 3 + 1];
+            const r: i32 = signed[i * 3 + 2];
             const t1 = b >> 2;
             const t2 = r + (r >> 1);
             const t3 = y + 128 - t1;
@@ -1480,7 +1487,7 @@ fn decodePalette(a: Allocator, data: []const u8) Error!Palette {
     if (data.len < 3) return error.Corrupt;
     const version = data[0];
     if (version & 0x7f != 0) return error.Unsupported;
-    const n = (@as(usize, data[1]) << 8) | data[2];
+    const n: usize = std.mem.readInt(u16, data[1..3], .big);
     if (data.len < 3 + n * 3) return error.Corrupt;
     const colors = try a.alloc([3]u8, n);
     for (colors, 0..) |*c, i| {
@@ -1503,7 +1510,7 @@ fn decodePalette(a: Allocator, data: []const u8) Error!Palette {
     return .{ .colors = colors, .indices = indices };
 }
 
-/// JPEG decoding is the platform's business (ImageIO): RGB, rows top-down, w*h*3 bytes.
+/// JPEG decoding is the platform's business (ImageIO): RGB, w*h*3 bytes, rows bottom-up like every Pixmap.
 pub const JpegFn = *const fn (a: Allocator, data: []const u8) ?Pixmap;
 
 pub const Page = struct {
@@ -1513,7 +1520,7 @@ pub const Page = struct {
     palette: ?Palette = null,
     bg: ?Pixmap = null,
     fg: ?Pixmap = null,
-    text: []const u8 = &.{}, // the TXTa/TXTz payload, decompressed
+    text: ?Chunk = null, // TXTa, or TXTz still compressed: see `pageText`
 
     pub fn deinit(p: *Page) void {
         p.arena.deinit();
@@ -1533,6 +1540,10 @@ pub fn decodePage(gpa: Allocator, doc: *Document, index: usize, jpeg: ?JpegFn) E
     var page = Page{ .arena = std.heap.ArenaAllocator.init(gpa), .info = info };
     errdefer page.deinit();
     const a = page.arena.allocator();
+    // IW44 coefficients and reconstruction buffers: freed on return, only the pixmaps stay
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
     var inherited: ?*const Dict = null;
     var bg = Iw44{};
     var fg = Iw44{};
@@ -1540,12 +1551,7 @@ pub fn decodePage(gpa: Allocator, doc: *Document, index: usize, jpeg: ?JpegFn) E
     while (it.next()) |c| {
         if (c.is("INCL")) {
             const ci = doc.findComponent(trim(c.data)) orelse continue;
-            const form = doc.components[ci].form orelse continue;
-            var sub = form.children();
-            while (sub.next()) |s| if (s.is("Djbz")) {
-                inherited = try doc.dict(ci);
-                break;
-            };
+            if (try doc.dict(ci)) |d| inherited = d;
         } else if (c.is("Djbz")) {
             const d = try a.create(Dict);
             d.* = try decodeJb2Dict(a, c.data, inherited);
@@ -1557,31 +1563,29 @@ pub fn decodePage(gpa: Allocator, doc: *Document, index: usize, jpeg: ?JpegFn) E
         } else if (c.is("FGbz")) {
             page.palette = try decodePalette(a, c.data);
         } else if (c.is("BG44")) {
-            try bg.chunk(a, c.data);
+            try bg.chunk(sa, c.data);
         } else if (c.is("FG44")) {
-            try fg.chunk(a, c.data);
+            try fg.chunk(sa, c.data);
         } else if (c.is("BGjp") or c.is("FGjp")) {
             if (jpeg) |f| if (f(a, c.data)) |pm| {
-                const flipped = try flip(a, pm);
-                if (c.is("BGjp")) page.bg = flipped else page.fg = flipped;
+                if (c.is("BGjp")) page.bg = pm else page.fg = pm;
             };
-        } else if (c.is("TXTa")) {
-            page.text = c.data;
-        } else if (c.is("TXTz")) {
-            page.text = bzz(a, c.data) catch &.{};
+        } else if (c.is("TXTa") or c.is("TXTz")) {
+            page.text = c;
         }
     }
-    if (bg.started) page.bg = try bg.pixmap(a);
-    if (fg.started) page.fg = try fg.pixmap(a);
+    if (bg.started) page.bg = try bg.pixmap(a, sa);
+    if (fg.started) page.fg = try fg.pixmap(a, sa);
     return page;
 }
 
-fn flip(a: Allocator, pm: Pixmap) Error!Pixmap {
-    const ch: usize = if (pm.gray) 1 else 3;
-    const row = pm.w * ch;
-    const out = try a.alloc(u8, pm.data.len);
-    for (0..pm.h) |r| @memcpy(out[(pm.h - 1 - r) * row ..][0..row], pm.data[r * row ..][0..row]);
-    return .{ .w = pm.w, .h = pm.h, .gray = pm.gray, .data = out };
+/// The hidden text layer: 24-bit length, UTF-8 text, then the zone tree.
+pub fn pageText(a: Allocator, page: *const Page) Error![]const u8 {
+    const c = page.text orelse return "";
+    const raw = if (c.is("TXTz")) try bzz(a, c.data) else c.data;
+    if (raw.len < 3) return "";
+    const n = std.mem.readInt(u24, raw[0..3], .big);
+    return raw[3..][0..@min(n, raw.len - 3)];
 }
 
 // --------------------------------------------------------------------------------------------- Render

@@ -10,16 +10,27 @@ test "BZZ decodes DjVuLibre's encoder output" {
     try testing.expectEqualStrings(@embedFile("meditations.txt"), out);
 }
 
-fn book() !?[]u8 {
-    const path = testing.environ.getPosix("FOLIO_BOOK") orelse return null;
-    return try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(1 << 30));
-}
+const Book = struct {
+    bytes: []u8,
+    doc: *djvu.Document,
+
+    fn open() !Book {
+        const path = testing.environ.getPosix("FOLIO_BOOK") orelse return error.SkipZigTest;
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(1 << 30));
+        errdefer testing.allocator.free(bytes);
+        return .{ .bytes = bytes, .doc = try djvu.Document.open(testing.allocator, bytes) };
+    }
+
+    fn close(b: Book) void {
+        b.doc.deinit();
+        testing.allocator.free(b.bytes);
+    }
+};
 
 test "book: directory, outline, page sizes" {
-    const bytes = try book() orelse return error.SkipZigTest;
-    defer testing.allocator.free(bytes);
-    const doc = try djvu.Document.open(testing.allocator, bytes);
-    defer doc.deinit();
+    const b = try Book.open();
+    defer b.close();
+    const doc = b.doc;
     try testing.expectEqual(261, doc.components.len);
     try testing.expectEqual(260, doc.pages.len);
     try testing.expectEqual(56, doc.bookmarks.len);
@@ -42,19 +53,17 @@ fn maskPixels(doc: *djvu.Document, index: usize) !usize {
 }
 
 test "book: JB2 masks match ddjvu -mode=mask" {
-    const bytes = try book() orelse return error.SkipZigTest;
-    defer testing.allocator.free(bytes);
-    const doc = try djvu.Document.open(testing.allocator, bytes);
-    defer doc.deinit();
+    const b = try Book.open();
+    defer b.close();
+    const doc = b.doc;
     try testing.expectEqual(208969, try maskPixels(doc, 1)); // shapes of its own
     try testing.expectEqual(1361814, try maskPixels(doc, 2)); // shapes from the shared Djbz
 }
 
 test "book: IW44 colour background matches ddjvu -mode=background" {
-    const bytes = try book() orelse return error.SkipZigTest;
-    defer testing.allocator.free(bytes);
-    const doc = try djvu.Document.open(testing.allocator, bytes);
-    defer doc.deinit();
+    const b = try Book.open();
+    defer b.close();
+    const doc = b.doc;
     var page = try djvu.decodePage(testing.allocator, doc, 0, null);
     defer page.deinit();
     const bg = page.bg.?;
@@ -67,10 +76,9 @@ test "book: IW44 colour background matches ddjvu -mode=background" {
 }
 
 test "book: every page decodes" {
-    const bytes = try book() orelse return error.SkipZigTest;
-    defer testing.allocator.free(bytes);
-    const doc = try djvu.Document.open(testing.allocator, bytes);
-    defer doc.deinit();
+    const b = try Book.open();
+    defer b.close();
+    const doc = b.doc;
     for (0..doc.pages.len) |i| {
         var page = try djvu.decodePage(testing.allocator, doc, i, null);
         page.deinit();

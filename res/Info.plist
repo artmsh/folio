@@ -9,6 +9,7 @@
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleVersion</key><string>1</string>
 	<key>CFBundleShortVersionString</key><string>0.1</string>
+	<key>CFBundleIconFile</key><string>Folio</string>
 	<key>LSMinimumSystemVersion</key><string>13.0</string>
 	<key>NSHighResolutionCapable</key><true/>
 	<key>UTImportedTypeDeclarations</key>

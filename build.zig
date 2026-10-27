@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) void {
     // Folio.app: the bundle Launch Services needs to offer folio for .djvu files.
     const app_step = b.step("app", "Assemble zig-out/Folio.app");
     app_step.dependOn(&b.addInstallFile(b.path("res/Info.plist"), "Folio.app/Contents/Info.plist").step);
+    app_step.dependOn(&b.addInstallFile(b.path("res/Folio.icns"), "Folio.app/Contents/Resources/Folio.icns").step);
     app_step.dependOn(&b.addInstallFile(exe.getEmittedBin(), "Folio.app/Contents/MacOS/folio").step);
 
     const run = b.addRunArtifact(exe);
