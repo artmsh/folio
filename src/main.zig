@@ -368,9 +368,7 @@ const Viewer = struct {
         const p = @min(page, v.pageCount() - 1);
         v.scroll_y = v.tops[p] - gap;
         v.clamp();
-        v.current = p;
-        v.update(true);
-        v.updateTitle();
+        v.update(true); // sets `current`, retitles and saves the position
     }
 
     fn scrollBy(v: *Viewer, dx: f64, dy: f64) void {
@@ -401,6 +399,7 @@ const Viewer = struct {
         var buf: [std.fs.max_path_bytes + 16]u8 = undefined;
         const defaults = msg0(class("NSUserDefaults"), "standardUserDefaults");
         send(fn (id, SEL, f64, id) callconv(.c) void, defaults, "setDouble:forKey:", .{ pos, v.defaultsKey(&buf) });
+        _ = send(fn (id, SEL) callconv(.c) bool, defaults, "synchronize", .{}); // survive a kill
     }
 
     fn restorePosition(v: *Viewer) void {
@@ -553,6 +552,7 @@ fn keyDown(_: id, _: SEL, event: id) callconv(.c) void {
 
 fn windowDidResize(_: id, _: SEL, _: id) callconv(.c) void {
     const v = &viewer;
+    if (v.root == null or v.tops.len == 0) return;
     const bounds = send(fn (id, SEL) callconv(.c) NSRect, v.view, "bounds", .{});
     const top = v.pageAt(v.scroll_y);
     const frac = (v.scroll_y - v.tops[top]) / (v.page_h[top] * v.zoom);
@@ -568,6 +568,7 @@ fn windowDidResize(_: id, _: SEL, _: id) callconv(.c) void {
 
 fn windowDidChangeBackingProperties(_: id, _: SEL, _: id) callconv(.c) void {
     const v = &viewer;
+    if (v.root == null or v.tops.len == 0) return;
     v.scale = send(fn (id, SEL) callconv(.c) f64, v.window, "backingScaleFactor", .{});
     v.update(true);
 }
@@ -679,9 +680,11 @@ fn bookmarkPage(doc: *const djvu.Document, url: []const u8) usize {
 
 // ----------------------------------------------------------------------- main
 
-fn openDocument(path: [:0]const u8) !void {
+fn openDocument(given: [:0]const u8) !void {
     const v = &viewer;
     const io = v.io;
+    // absolute: the saved position is keyed by it, and AppKit echoes argv back absolutised
+    const path = Io.Dir.cwd().realPathFileAlloc(io, given, gpa) catch given;
     const t0 = Io.Clock.Timestamp.now(io, .awake);
     const bytes = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 31));
     const doc = try djvu.Document.open(gpa, bytes);
@@ -725,7 +728,6 @@ fn openDocument(path: [:0]const u8) !void {
     send(fn (id, SEL, bool) callconv(.c) void, v.window, "setReleasedWhenClosed:", .{false});
     send(fn (id, SEL) callconv(.c) void, v.window, "center", .{});
     send(fn (id, SEL, id) callconv(.c) void, v.window, "setDelegate:", .{delegate});
-    send(fn (id, SEL, id) callconv(.c) void, v.window, "setFrameAutosaveName:", .{nsString("FolioWindow")});
 
     v.root = msg0(class("CALayer"), "layer");
     send(fn (id, SEL, bool) callconv(.c) void, v.root, "setGeometryFlipped:", .{true});
@@ -744,6 +746,8 @@ fn openDocument(path: [:0]const u8) !void {
     v.zoom = v.fitZoom(.width);
     v.layout();
     v.restorePosition();
+    // only now: restoring a saved frame resizes the window, and windowDidResize: needs the layout
+    send(fn (id, SEL, id) callconv(.c) void, v.window, "setFrameAutosaveName:", .{nsString("FolioWindow")});
     v.update(true);
     v.updateTitle();
     send(fn (id, SEL, id) callconv(.c) void, v.window, "makeKeyAndOrderFront:", .{null});

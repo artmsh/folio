@@ -49,10 +49,14 @@ document.
 On *Марк Аврелий, Размышления* (Литературные памятники, 260 pages, 4000×5100 at 600 dpi, bundled DJVM
 with a shared Djbz):
 
-- JB2 masks are bit-identical to `ddjvu -mode=mask`, both on page 2 (its own shapes) and on page 3
-  (shapes from the shared dictionary).
-- The IW44 colour background of page 1 (four BG44 chunks, 1334×1700) is byte-identical to
-  `ddjvu -mode=background -subsample=3` over the 1333 columns ddjvu emits.
+- JB2 masks are bit-identical to `ddjvu -mode=mask` on all 257 pages that have one, both for pages
+  with their own shapes and for pages using the shared dictionary.
+- IW44 colour backgrounds are byte-identical to `ddjvu -mode=background`. Page 1 (four BG44 chunks,
+  1334×1700) matches at `-subsample=3` over the 1333 columns ddjvu emits, and page 260 (6337×2544,
+  full resolution) matches exactly.
+- The composite is not ddjvu-identical. Folio resamples straight to the target width (area-averaged
+  mask, bilinear layers), so on a text page compared at ddjvu's `-subsample=3` the mean absolute
+  error is about 5 levels, all of it on glyph edges.
 - DIRM: 261 components and 260 pages. NAVM: 56 bookmarks.
 - `folio book.djvu --bench 1800` (ReleaseFast, M-series) decodes and renders all 260 pages at
   1800 px wide in 2.8 s, 10.9 ms per page. The slowest page is the 6337×2544 colour dust jacket at
