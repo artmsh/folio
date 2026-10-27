@@ -256,13 +256,22 @@ pub const Chunk = struct {
 pub const ChunkIter = struct {
     buf: []const u8,
     pos: usize = 0,
+    corrupt: bool = false,
 
     pub fn next(it: *ChunkIter) ?Chunk {
-        if (it.pos + 8 > it.buf.len) return null;
+        if (it.pos >= it.buf.len) return null;
+        if (it.buf.len - it.pos < 8) {
+            it.corrupt = true;
+            return null;
+        }
         const id = it.buf[it.pos..][0..4].*;
         const size = std.mem.readInt(u32, it.buf[it.pos + 4 ..][0..4], .big);
         const start = it.pos + 8;
-        const end = @min(it.buf.len, start + size);
+        if (size > it.buf.len - start) {
+            it.corrupt = true;
+            return null;
+        }
+        const end = start + size;
         it.pos = start + size + (size & 1);
         return .{ .id = id, .data = it.buf[start..end] };
     }
@@ -320,7 +329,7 @@ pub const Document = struct {
         const ft = top.formType();
         var pages: std.ArrayList(PageInfo) = .empty;
         if (std.mem.eql(u8, &ft, "DJVU")) {
-            try pages.append(arena, pageInfo(top));
+            try pages.append(arena, try pageInfo(top));
         } else if (std.mem.eql(u8, &ft, "DJVM")) {
             var it = top.children();
             var dirm: ?Chunk = null;
@@ -329,12 +338,14 @@ pub const Document = struct {
                 if (c.is("DIRM")) dirm = c;
                 if (c.is("NAVM")) navm = c;
             }
+            if (it.corrupt) return error.Corrupt;
             d.components = try decodeDirm(arena, bytes, dirm orelse return error.Corrupt);
             for (d.components) |c| {
-                if (c.kind() == 1) try pages.append(arena, pageInfo(c.form orelse return error.Unsupported));
+                if (c.kind() == 1) try pages.append(arena, try pageInfo(c.form orelse return error.Unsupported));
             }
             if (navm) |n| d.bookmarks = decodeNavm(arena, n.data) catch &.{};
         } else return error.Unsupported;
+        if (pages.items.len == 0) return error.Corrupt;
         d.pages = pages.items;
         d.dicts = try arena.alloc(?*Dict, d.components.len);
         @memset(d.dicts, null);
@@ -388,22 +399,24 @@ fn trim(s: []const u8) []const u8 {
     return std.mem.trim(u8, s, " \t\r\n\x00");
 }
 
-fn pageInfo(form: Chunk) PageInfo {
+fn pageInfo(form: Chunk) Error!PageInfo {
+    if (!form.is("FORM") or !std.mem.eql(u8, &form.formType(), "DJVU")) return error.Corrupt;
     var p = PageInfo{ .form = form };
+    var found = false;
     var it = form.children();
     while (it.next()) |c| {
         if (!c.is("INFO")) continue;
         const b = c.data;
-        if (b.len >= 4) {
-            p.width = std.mem.readInt(u16, b[0..2], .big);
-            p.height = std.mem.readInt(u16, b[2..4], .big);
-        }
+        if (found or b.len < 5) return error.Corrupt;
+        found = true;
+        p.width = std.mem.readInt(u16, b[0..2], .big);
+        p.height = std.mem.readInt(u16, b[2..4], .big);
         if (b.len >= 5) p.version = b[4];
         if (b.len >= 6 and b[5] != 0xff) p.version = std.mem.readInt(u16, b[4..6], .little);
         if (b.len >= 8 and b[7] != 0xff) p.dpi = std.mem.readInt(u16, b[6..8], .little);
         if (p.dpi < 25 or p.dpi > 6000) p.dpi = 300;
-        break;
     }
+    if (it.corrupt or !found or p.width == 0 or p.height == 0) return error.Corrupt;
     return p;
 }
 
@@ -413,8 +426,9 @@ fn decodeDirm(arena: Allocator, bytes: []const u8, dirm: Chunk) Error![]Componen
     const bundled = b[0] & 0x80 != 0;
     const ver = b[0] & 0x7f;
     if (!bundled) return error.Unsupported; // indirect documents: pages live in separate files
+    if (ver > 1) return error.Unsupported;
     const n: usize = std.mem.readInt(u16, b[1..3], .big);
-    if (b.len < 3 + 4 * n) return error.Corrupt;
+    if (b.len < 3 + (if (ver == 0) @as(usize, 7) else 4) * n) return error.Corrupt;
     const comps = try arena.alloc(Component, n);
     var pos: usize = 3;
     for (comps) |*c| {
@@ -1685,53 +1699,92 @@ pub fn render(gpa: Allocator, page: *const Page, tw: u32, th: u32, px: u32, out:
         m.* = @intCast(@as(u64, ph - 1 - y) * th / ph);
         cnty[m.*] += 1;
     }
-    const cov = try a.alloc(u16, tw * th);
+    // Sweep source scanlines. A generation per x prevents overlapping blits from counting
+    // the same source pixel twice, without allocating a full-resolution bitmap.
+    const cov = try a.alloc(u32, tw);
     @memset(cov, 0);
-    const multi = if (page.palette) |p| p.colors.len > 1 and p.indices.len == mask.blits.len else false;
-    const cidx: []u16 = if (multi) try a.alloc(u16, tw * th) else &.{};
-    for (mask.blits, 0..) |b, bi| {
-        if (b.shapeno >= mask.shapes.len) continue;
-        const s = mask.shapes[b.shapeno];
-        const color: u16 = if (multi) page.palette.?.indices[bi] else 0;
-        const c_lo: usize = if (b.left < 0) @intCast(-b.left) else 0;
-        const c_hi: usize = @intCast(std.math.clamp(@as(i64, pw) - b.left, 0, s.w));
-        if (c_lo >= c_hi) continue;
-        const xm = xmap[@intCast(b.left + @as(i32, @intCast(c_lo)))..];
-        for (0..s.h) |r| {
-            const y = b.bottom + @as(i32, @intCast(r));
-            if (y < 0 or y >= ph) continue;
-            const orow = ymap[@intCast(y)] * tw;
-            const src = s.data[s.border + r * s.stride() ..][c_lo..c_hi];
-            for (src, 0..) |v, k| {
-                if (v == 0) continue;
-                const o = orow + xm[k];
-                cov[o] +|= 1;
-                if (multi) cidx[o] = color;
-            }
+    const multi = if (page.palette) |p| p.colors.len > 1 and p.indices.len == mask.blits.len and page.fg == null else false;
+    const sums: [][3]u64 = if (multi) try a.alloc([3]u64, tw) else &.{};
+    @memset(sums, .{ 0, 0, 0 });
+    const seen = try a.alloc(u32, pw);
+    @memset(seen, 0);
+    const colors: []u16 = if (multi) try a.alloc(u16, pw) else &.{};
+    const order = try a.alloc(usize, mask.blits.len);
+    for (order, 0..) |*index, i| index.* = i;
+    const ByBottom = struct {
+        fn less(blits: []const Blit, lhs: usize, rhs: usize) bool {
+            return blits[lhs].bottom < blits[rhs].bottom;
         }
-    }
+    };
+    std.mem.sort(usize, order, mask.blits, ByBottom.less);
+    var active: std.ArrayList(usize) = .empty;
+    var next: usize = 0;
     var fg: []u8 = &.{};
     if (page.fg) |*f| {
-        fg = try a.alloc(u8, tw * th * px);
+        fg = try a.alloc(u8, @as(usize, tw) * th * px);
         try resampleLayer(a, f, pw, ph, tw, th, px, fg);
     }
     const default: [3]u8 = if (page.palette) |p| (if (p.colors.len > 0) p.colors[0] else .{ 0, 0, 0 }) else .{ 0, 0, 0 };
-    for (0..th) |oy| {
-        for (0..tw) |ox| {
-            const o = oy * tw + ox;
-            const c = cov[o];
-            if (c == 0) continue;
-            const area = cntx[ox] * cnty[oy];
-            const alpha: u32 = @min(255, (@as(u32, c) * 255 + area / 2) / area);
-            var fgc: [3]u8 = if (multi) page.palette.?.colors[cidx[o]] else default;
-            if (fg.len > 0) for (0..3) |k| {
-                fgc[k] = fg[o * px + @min(k, nc - 1)];
-            };
-            for (0..nc) |k| {
-                const d = &out[o * px + k];
-                d.* = @intCast((@as(u32, d.*) * (255 - alpha) + @as(u32, fgc[k]) * alpha + 127) / 255);
+    for (0..ph) |y| {
+        var count: usize = 0;
+        for (active.items) |bi| {
+            const b = mask.blits[bi];
+            if (@as(i64, b.bottom) + mask.shapes[b.shapeno].h > y) {
+                active.items[count] = bi;
+                count += 1;
             }
         }
+        active.shrinkRetainingCapacity(count);
+        var added = false;
+        while (next < order.len and mask.blits[order[next]].bottom <= @as(i64, @intCast(y))) : (next += 1) {
+            const bi = order[next];
+            const b = mask.blits[bi];
+            if (b.shapeno >= mask.shapes.len or @as(i64, b.bottom) + mask.shapes[b.shapeno].h <= y) continue;
+            try active.append(a, bi);
+            added = true;
+        }
+        // Preserve JB2 painting order when differently colored shapes overlap.
+        if (multi and added) std.mem.sort(usize, active.items, {}, std.sort.asc(usize));
+        const oy = ymap[y];
+        for (active.items) |bi| {
+            const b = mask.blits[bi];
+            const shape = mask.shapes[b.shapeno];
+            const c_lo: usize = @intCast(@max(0, -@as(i64, b.left)));
+            const c_hi: usize = @intCast(std.math.clamp(@as(i64, pw) - b.left, 0, shape.w));
+            if (c_lo >= c_hi) continue;
+            const r: usize = @intCast(@as(i64, @intCast(y)) - b.bottom);
+            const src = shape.data[shape.border + r * shape.stride() ..][c_lo..c_hi];
+            for (src, c_lo..) |ink, c| {
+                if (ink == 0) continue;
+                const x: usize = @intCast(@as(i64, b.left) + @as(i64, @intCast(c)));
+                const ox = xmap[x];
+                if (seen[x] != y + 1) {
+                    seen[x] = @intCast(y + 1);
+                    cov[ox] += 1;
+                } else if (multi) {
+                    const old = page.palette.?.colors[colors[x]];
+                    for (0..3) |k| sums[ox][k] -= old[k];
+                }
+                if (multi) {
+                    colors[x] = page.palette.?.indices[bi];
+                    const color = page.palette.?.colors[colors[x]];
+                    for (0..3) |k| sums[ox][k] += color[k];
+                }
+            }
+        }
+        if (y + 1 < ph and ymap[y + 1] == oy) continue;
+        for (0..tw) |ox| {
+            const c = cov[ox];
+            if (c == 0) continue;
+            const area: u64 = @as(u64, cntx[ox]) * cnty[oy];
+            const o = (@as(usize, oy) * tw + ox) * px;
+            for (0..nc) |k| {
+                const ink: u64 = if (multi) sums[ox][k] else @as(u64, if (fg.len > 0) fg[o + k] else default[k]) * c;
+                out[o + k] = @intCast((@as(u64, out[o + k]) * (area - c) + ink + area / 2) / area);
+            }
+        }
+        @memset(cov, 0);
+        @memset(sums, .{ 0, 0, 0 });
     }
 }
 

@@ -9,7 +9,7 @@ JPEG layers (BGjp/FGjp) go to ImageIO. Built in the same style as glance, mote a
 ```
 zig build -Doptimize=ReleaseFast        # zig-out/bin/folio
 zig build app -Doptimize=ReleaseFast    # zig-out/Folio.app, registers .djvu/.djv (image/vnd.djvu)
-zig build test                          # FOLIO_BOOK=/path/to/book.djvu adds the book checks
+zig build test                          # decoder + native viewer tests; FOLIO_BOOK adds book checks
 ```
 
 ## Reading
@@ -72,3 +72,5 @@ Indirect (multi-file) documents, Smmr (G4) masks, and the INFO rotation flag.
 ## Licence
 
 GPL-2.0-or-later, as a derivative of DjVuLibre (© 1999–2002 LizardTech, AT&T; Léon Bottou, Yann Le Cun).
+
+Review findings and regression evidence: [QA_REVIEW.md](QA_REVIEW.md).

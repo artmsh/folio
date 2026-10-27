@@ -33,5 +33,8 @@ pub fn build(b: *std.Build) void {
     test_mod.addAnonymousImport("meditations.bzz", .{ .root_source_file = b.path("testdata/meditations.bzz") });
     test_mod.addAnonymousImport("meditations.txt", .{ .root_source_file = b.path("testdata/meditations.txt") });
     const tests = b.addTest(.{ .root_module = test_mod });
-    b.step("test", "Run decoder tests (book-dependent ones need FOLIO_BOOK)").dependOn(&b.addRunArtifact(tests).step);
+    const test_step = b.step("test", "Run decoder and macOS viewer tests (book-dependent ones need FOLIO_BOOK)");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+    const viewer_tests = b.addTest(.{ .root_module = mod });
+    test_step.dependOn(&b.addRunArtifact(viewer_tests).step);
 }

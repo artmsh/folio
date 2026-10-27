@@ -12,6 +12,7 @@ const CFTypeRef = ?*anyopaque;
 extern "objc" fn objc_getClass(name: [*:0]const u8) Class;
 extern "objc" fn sel_registerName(name: [*:0]const u8) SEL;
 extern "objc" fn objc_msgSend() void;
+extern "objc" fn objc_msgSend_stret() void;
 extern "objc" fn objc_allocateClassPair(superclass: Class, name: [*:0]const u8, extra_bytes: usize) Class;
 extern "objc" fn objc_registerClassPair(cls: Class) void;
 extern "objc" fn class_addMethod(cls: Class, name: SEL, imp: IMP, types: [*:0]const u8) bool;
@@ -21,7 +22,14 @@ const NSPoint = extern struct { x: f64, y: f64 };
 
 /// Send `selector` to `target`. `Fn` is the C signature of the method, receiver and selector included.
 fn send(comptime Fn: type, target: id, selector: [*:0]const u8, args: anytype) @typeInfo(Fn).@"fn".return_type.? {
-    const f: *const Fn = @ptrCast(&objc_msgSend);
+    const Return = @typeInfo(Fn).@"fn".return_type.?;
+    // Intel passes large structure results through a hidden pointer; its ObjC dispatcher
+    // needs the matching entry point. Apple Silicon uses objc_msgSend for every result.
+    const stret = @import("builtin").cpu.arch == .x86_64 and switch (@typeInfo(Return)) {
+        .@"struct" => @sizeOf(Return) > 16,
+        else => false,
+    };
+    const f: *const Fn = @ptrCast(if (stret) &objc_msgSend_stret else &objc_msgSend);
     return @call(.auto, f, .{ target, sel_registerName(selector) } ++ args);
 }
 
@@ -253,6 +261,7 @@ const Slot = struct {
     layer: id = null,
     rendered_w: u32 = 0, // width in pixels of the image the layer shows
     busy: bool = false, // a job for this page is in flight
+    failed_w: u32 = 0, // do not spin on a failed decode/render at this width
     /// The render width this page should get; a worker drops a job that no longer matches.
     want: std.atomic.Value(u32) = .init(0),
     w: f64 = 1, // page size in points at zoom 1 (72 dpi)
@@ -422,6 +431,10 @@ const Viewer = struct {
     fn request(v: *Viewer, i: usize) void {
         const s = &v.slots[i];
         const w = v.wantWidth(i);
+        if (s.failed_w == w) {
+            s.want.store(0, .release);
+            return;
+        }
         if (s.rendered_w != 0 and (v.zooming or (s.rendered_w * 100 >= w * 92 and s.rendered_w * 100 <= w * 125))) {
             s.want.store(s.rendered_w, .release);
             return;
@@ -485,20 +498,47 @@ const Viewer = struct {
         return nsStringN(std.fmt.bufPrint(&buf, "position:{s}", .{v.path}) catch "position");
     }
 
-    /// Stored as page index plus the fraction of the page above the top of the window.
+    /// Keep page and fraction separate: the fraction can exceed one in an inter-page gap.
+    fn storedPosition(v: *const Viewer) [2]f64 {
+        const a = v.anchorAt(0);
+        return .{ @floatFromInt(a.page), a.frac };
+    }
+
+    fn seekPosition(v: *Viewer, pos: [2]f64) void {
+        if (v.pageCount() == 0 or !std.math.isFinite(pos[0]) or !std.math.isFinite(pos[1]) or pos[0] < 0) return;
+        const p: usize = @intFromFloat(@min(pos[0], @as(f64, @floatFromInt(v.pageCount() - 1))));
+        v.seek(.{ .page = p, .frac = pos[1] }, 0);
+    }
+
     fn savePosition(v: *Viewer) void {
         if (v.slots.len == 0) return;
-        const a = v.anchorAt(0);
         const defaults = msg0(class("NSUserDefaults"), "standardUserDefaults");
-        send(fn (id, SEL, f64, id) callconv(.c) void, defaults, "setDouble:forKey:", .{ @as(f64, @floatFromInt(a.page)) + a.frac, v.defaultsKey() });
+        const pos = v.storedPosition();
+        const objects = [_]id{
+            send(fn (id, SEL, f64) callconv(.c) id, class("NSNumber"), "numberWithDouble:", .{pos[0]}),
+            send(fn (id, SEL, f64) callconv(.c) id, class("NSNumber"), "numberWithDouble:", .{pos[1]}),
+        };
+        const array = send(fn (id, SEL, [*]const id, usize) callconv(.c) id, class("NSArray"), "arrayWithObjects:count:", .{ &objects, objects.len });
+        send(fn (id, SEL, id, id) callconv(.c) void, defaults, "setObject:forKey:", .{ array, v.defaultsKey() });
     }
 
     fn restorePosition(v: *Viewer) void {
         const defaults = msg0(class("NSUserDefaults"), "standardUserDefaults");
-        const pos = send(fn (id, SEL, id) callconv(.c) f64, defaults, "doubleForKey:", .{v.defaultsKey()});
-        if (pos <= 0) return;
-        const p: usize = @min(v.pageCount() - 1, @as(usize, @intFromFloat(pos)));
-        v.seek(.{ .page = p, .frac = pos - @as(f64, @floatFromInt(p)) }, 0);
+        const value = send(fn (id, SEL, id) callconv(.c) id, defaults, "objectForKey:", .{v.defaultsKey()}) orelse return;
+        if (send(fn (id, SEL, id) callconv(.c) bool, value, "isKindOfClass:", .{class("NSArray")})) {
+            if (send(fn (id, SEL) callconv(.c) usize, value, "count", .{}) != 2) return;
+            var pos: [2]f64 = undefined;
+            for (&pos, 0..) |*part, i| {
+                const number = send(fn (id, SEL, usize) callconv(.c) id, value, "objectAtIndex:", .{i});
+                if (!send(fn (id, SEL, id) callconv(.c) bool, number, "isKindOfClass:", .{class("NSNumber")})) return;
+                part.* = send(fn (id, SEL) callconv(.c) f64, number, "doubleValue", .{});
+            }
+            v.seekPosition(pos);
+        } else if (send(fn (id, SEL, id) callconv(.c) bool, value, "isKindOfClass:", .{class("NSNumber")})) {
+            // Read positions saved by earlier releases.
+            const pos = send(fn (id, SEL) callconv(.c) f64, value, "doubleValue", .{});
+            if (std.math.isFinite(pos) and pos > 0) v.seekPosition(.{ @floor(pos), pos - @floor(pos) });
+        }
     }
 };
 var viewer: Viewer = undefined;
@@ -518,6 +558,7 @@ const Job = struct {
     page: usize,
     tw: u32,
     image: CFTypeRef = null,
+    failed: bool = false,
 
     fn wanted(job: *const Job) bool {
         return viewer.slots[job.page].want.load(.acquire) == job.tw;
@@ -530,33 +571,42 @@ const Job = struct {
         const v = &viewer;
         const t0 = Io.Clock.Timestamp.now(v.io, .awake);
         const entry = cache.get(v.doc, job.page) catch |err| {
+            job.failed = true;
             std.debug.print("page {d}: {s}\n", .{ job.page + 1, @errorName(err) });
             return;
         };
         defer cache.release(entry);
         if (!job.wanted()) return; // superseded while decoding; the page stays cached
         const t1 = Io.Clock.Timestamp.now(v.io, .awake);
-        job.image = renderImage(&entry.page, job.tw) catch null;
+        job.image = renderImage(&entry.page, job.tw) catch {
+            job.failed = true;
+            return;
+        };
         std.debug.print("page {d}: decode {d:.1} ms, render {d} px wide {d:.1} ms\n", .{ job.page + 1, ms(t0, t1), job.tw, ms(t1, Io.Clock.Timestamp.now(v.io, .awake)) });
     }
 
     fn done(ctx: ?*anyopaque) callconv(.c) void {
         const job: *Job = @ptrCast(@alignCast(ctx.?));
         defer gpa.destroy(job);
-        const v = &viewer;
-        const s = &v.slots[job.page];
+        defer if (job.image) |img| CGImageRelease(img);
+        if (job.finish(&viewer.slots[job.page])) viewer.request(job.page);
+    }
+
+    /// Apply a completion on the main thread and decide whether a replacement is needed.
+    fn finish(job: *const Job, s: *Slot) bool {
         s.busy = false;
+        const want = s.want.load(.acquire);
+        if (want == job.tw and job.failed) s.failed_w = job.tw;
         if (job.image) |img| {
-            defer CGImageRelease(img);
-            if (s.layer != null and job.wanted()) {
+            if (s.layer != null and want == job.tw) {
                 noAnimations();
                 send(fn (id, SEL, CFTypeRef) callconv(.c) void, s.layer, "setContents:", .{img});
                 commitAnimations();
                 s.rendered_w = job.tw;
+                s.failed_w = 0;
             }
         }
-        const want = s.want.load(.acquire);
-        if (s.layer != null and want != 0 and want != s.rendered_w) v.request(job.page);
+        return s.layer != null and want != 0 and want != s.rendered_w and want != s.failed_w;
     }
 };
 
@@ -707,7 +757,7 @@ fn applicationOpenFile(_: id, _: SEL, _: id, filename: id) callconv(.c) bool {
 
 /// View and Go menu items carry their `Action` in the tag; Contents items carry a page.
 fn act(_: id, _: SEL, sender: id) callconv(.c) void {
-    viewer.perform(@enumFromInt(send(fn (id, SEL) callconv(.c) isize, sender, "tag", .{})));
+    viewer.perform(@fromBackingInt(@intCast(send(fn (id, SEL) callconv(.c) isize, sender, "tag", .{}))));
 }
 
 fn goBookmark(_: id, _: SEL, sender: id) callconv(.c) void {
@@ -747,7 +797,7 @@ fn buildMenus(delegate: id) void {
         .{ .menu = 1, .title = "Last Page", .key = "", .action = .last_page },
     };
     const menus = [2]id{ submenu(bar, "View"), submenu(bar, "Go") };
-    for (items) |it| _ = menuItem(menus[it.menu], it.title, "act:", it.key, delegate, @intFromEnum(it.action));
+    for (items) |it| _ = menuItem(menus[it.menu], it.title, "act:", it.key, delegate, @backingInt(it.action));
     if (doc.bookmarks.len > 0) {
         const contents = submenu(bar, "Contents");
         for (doc.bookmarks) |b| {
@@ -1000,4 +1050,63 @@ fn cli(io: Io, args: []const [:0]const u8) !void {
         else => unreachable,
     }
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = args[4], .data = out.items });
+}
+
+// Native regression tests exercise the same geometry and render-completion code as AppKit.
+test "failed page rendering does not immediately retry forever" {
+    const pool = msg0(msg0(class("NSAutoreleasePool"), "alloc"), "init");
+    defer _ = msg0(pool, "drain");
+    var s = Slot{ .layer = msg0(class("CALayer"), "layer"), .busy = true, .want = .init(100) };
+    const job = Job{ .page = 0, .tw = 100, .failed = true };
+    try std.testing.expect(!job.finish(&s));
+    try std.testing.expect(!s.busy);
+}
+
+test "cancelled render requests a replacement at the new width" {
+    const pool = msg0(msg0(class("NSAutoreleasePool"), "alloc"), "init");
+    defer _ = msg0(pool, "drain");
+    var s = Slot{ .layer = msg0(class("CALayer"), "layer"), .busy = true, .want = .init(200) };
+    const job = Job{ .page = 0, .tw = 100 };
+    try std.testing.expect(job.finish(&s));
+}
+
+test "cancelled render retries when zoom returns to the original width" {
+    const pool = msg0(msg0(class("NSAutoreleasePool"), "alloc"), "init");
+    defer _ = msg0(pool, "drain");
+    var s = Slot{ .layer = msg0(class("CALayer"), "layer"), .busy = true, .want = .init(100) };
+    const job = Job{ .page = 0, .tw = 100 };
+    try std.testing.expect(job.finish(&s));
+    try std.testing.expectEqual(0, s.failed_w);
+}
+
+test "saved position round-trips in the gap between differently sized pages" {
+    var slots = [_]Slot{ .{ .w = 100, .h = 100 }, .{ .w = 100, .h = 800 }, .{ .w = 100, .h = 1000 } };
+    var v = Viewer{ .io = std.testing.io, .doc = undefined, .slots = &slots, .view_w = 100, .view_h = 100 };
+    v.layout();
+    v.scroll_y = slots[0].top + slots[0].h + gap / 2;
+    const y = v.scroll_y;
+    const pos = v.storedPosition();
+    v.scroll_y = 0;
+    v.seekPosition(pos);
+    try std.testing.expectApproxEqAbs(y, v.scroll_y, 0.0001);
+}
+
+test "Objective-C bridge returns NSRect using the platform ABI" {
+    const pool = msg0(msg0(class("NSAutoreleasePool"), "alloc"), "init");
+    defer _ = msg0(pool, "drain");
+    const expected = NSRect{ .x = 10, .y = 20, .w = 640, .h = 480 };
+    const value = send(fn (id, SEL, NSRect) callconv(.c) id, class("NSValue"), "valueWithRect:", .{expected});
+    const actual = send(fn (id, SEL) callconv(.c) NSRect, value, "rectValue", .{});
+    try std.testing.expectEqual(expected, actual);
+}
+
+test "saved positions ignore non-finite preference values" {
+    var slots = [_]Slot{.{ .w = 100, .h = 1000 }};
+    var v = Viewer{ .io = std.testing.io, .doc = undefined, .slots = &slots, .view_w = 100, .view_h = 100, .scroll_y = 100 };
+    v.layout();
+    const invalid = [_][2]f64{ .{ std.math.nan(f64), 0 }, .{ std.math.inf(f64), 0 }, .{ 0, std.math.nan(f64) }, .{ 0, std.math.inf(f64) }, .{ -1, 0 } };
+    for (invalid) |pos| {
+        v.seekPosition(pos);
+        try std.testing.expectEqual(100, v.scroll_y);
+    }
 }
